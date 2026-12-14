@@ -114,19 +114,26 @@ def main():
     print("    * gemini-4-hydrogen     - Frontier fast agentic model (High thinking, fast execution)")
     print("    * gemini-4-argon        - Frontier interactive coding (Argon with thinking)")
     print("    * gemini-3.8-flash      - Ultra-fast & lightweight (Instant response)")
+    print("    * gemini-auto           - Auto model selection")
     print("    * gemini-2.5-pro / 2.0  - API compatibility aliases")
     print("    * claude-3-5-sonnet     - Claude alias (maps to Gemini 4)")
     print("    * gpt-4o                - OpenAI alias (maps to Gemini 4)")
     print("-" * 74)
-    print(f"  Server listening on http://127.0.0.1:{port}")
+    print(f"  Server listening on http://127.0.0.1:{port} (multi-threaded)")
     print("  Press Ctrl+C anytime to stop.")
     print("=" * 74)
     print()
 
-    # 4. Start HTTP Server
+    # 4. Start Multi-threaded HTTP Server
     try:
         from http.server import HTTPServer
-        server = HTTPServer(("0.0.0.0", port), gemini_web2api.GeminiHandler)
+        from socketserver import ThreadingMixIn
+
+        class ThreadedServer(ThreadingMixIn, HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        server = ThreadedServer(("0.0.0.0", port), gemini_web2api.GeminiHandler)
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n[*] Server stopped by user.")

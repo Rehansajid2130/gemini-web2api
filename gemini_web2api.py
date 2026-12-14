@@ -1824,6 +1824,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
                 self._handle_google_models_list()
 
+            elif self.path == "/api/version":
+
+                self.send_json({"version": __version__})
+
             elif self.path == "/":
 
                 self.send_json({"status": "ok", "version": __version__,
@@ -1834,7 +1838,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
                 self.send_json({"error": "not found"}, 404)
 
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
 
             pass
 
@@ -1874,7 +1878,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
                 self.send_json({"error": "not found"}, 404)
 
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
 
             pass
 
@@ -2100,7 +2104,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
                 self.wfile.flush()
 
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
 
                 pass
 
