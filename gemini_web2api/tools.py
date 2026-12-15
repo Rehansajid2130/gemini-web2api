@@ -18,30 +18,19 @@ def _compress_b64_if_needed(b64: str) -> str:
         from PIL import Image
         img_data = base64.b64decode(b64)
         img = Image.open(io.BytesIO(img_data))
-        # Resize to max 256px on longest side
         max_dim = 256
         ratio = min(max_dim / img.width, max_dim / img.height)
         if ratio < 1:
             img = img.resize((int(img.width * ratio), int(img.height * ratio)), Image.LANCZOS)
-        # Convert to JPEG with quality reduction
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="JPEG", quality=60)
         compressed = base64.b64encode(buf.getvalue()).decode()
         return compressed
     except Exception:
-        # If PIL not available, truncate (model will get partial data)
         return b64[:MAX_IMAGE_B64_SIZE]
 
 
 def _build_tool_choice_instruction(tool_choice, tool_defs: list) -> str:
-    """Build tool_choice constraint instruction.
-
-    tool_choice values:
-      - "none": do not call any tool
-      - "auto": decide whether to call tools (default)
-      - "required": must call at least one tool
-      - {"type": "function", "function": {"name": "xxx"}}: must call specific tool
-    """
     if tool_choice == "none":
         return "\n\nIMPORTANT: Do NOT call any tools. Respond with text only."
     if tool_choice == "required":
@@ -101,13 +90,222 @@ def _image_from_part(part: dict):
     return None
 
 
-def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> tuple:
-    """Convert OpenAI messages to (prompt_str, images_list).
+def _normalize_arguments_obj(raw_args) -> dict:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        parsed = _loads_lenient(s)
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
 
-    Returns (prompt, images) where images is a list of (bytes, mime_type) tuples.
-    """
+
+def _loads_lenient(text: str):
+    if not text or not text.strip():
+        return None
+    s = text.strip()
+    s = "".join(ch for ch in s if ord(ch) >= 32 or ch in "\t\n\r")
+    for candidate in (s, re.sub(r',(\s*[}\]])', r'\1', s)):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+        try:
+            return json.loads(candidate, strict=False)
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _coerce_tool_call_obj(data) -> list:
+    if isinstance(data, list):
+        results = []
+        for item in data:
+            results.extend(_coerce_tool_call_obj(item))
+        return results
+    if not isinstance(data, dict):
+        return []
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        fn = data.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            name = fn["name"]
+            raw_args = fn.get("arguments", fn.get("args", {}))
+            return [{"name": name.strip(), "args": _normalize_arguments_obj(raw_args)}]
+        return []
+    has_args_key = any(k in data for k in ("arguments", "args", "parameters", "input"))
+    if not has_args_key and set(data.keys()) != {"name"}:
+        return []
+    raw_args = data.get("arguments", data.get("args", data.get("parameters", data.get("input", {}))))
+    return [{"name": name.strip(), "args": _normalize_arguments_obj(raw_args)}]
+
+
+def _extract_balanced_json_objects(text: str) -> list:
+    objects = []
+    depth = 0
+    start_idx = None
+    in_string = False
+    escape_next = False
+    for i, ch in enumerate(text):
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == "\\" and in_string:
+            escape_next = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            if depth == 0:
+                start_idx = i
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start_idx is not None:
+                objects.append((start_idx, i + 1, text[start_idx:i + 1]))
+                start_idx = None
+    return objects
+
+
+def _extract_raw_calls(text: str, valid_tool_names: set = None) -> tuple:
+    if not text:
+        return "", []
+
+    extracted = []
+    working = text
+    fence = "`" * 3
+
+    open_fence_re = re.compile(
+        r'(?:^|\n)[ \t]*' + fence + r'[ \t]*(tool_call|function_call|json|tool|call)?[ \t]*\r?\n',
+        re.IGNORECASE,
+    )
+    close_fence_re = re.compile(r'\r?\n[ \t]*' + fence + r'[ \t]*(?=\r?\n|$)')
+    removals = []
+    pos = 0
+    while pos < len(working):
+        m = open_fence_re.search(working, pos)
+        if not m:
+            break
+        content_start = m.end()
+        search_from = content_start
+        matched_block = False
+        while search_from <= len(working):
+            cm = close_fence_re.search(working, search_from)
+            if not cm:
+                break
+            inner = working[content_start:cm.start()]
+            parsed = _loads_lenient(inner)
+            calls = _coerce_tool_call_obj(parsed) if parsed is not None else []
+            if calls and (not valid_tool_names or any(c["name"] in valid_tool_names for c in calls)):
+                if valid_tool_names:
+                    calls = [c for c in calls if c["name"] in valid_tool_names]
+                extracted.extend(calls)
+                removals.append((m.start(), cm.end()))
+                pos = cm.end()
+                matched_block = True
+                break
+            search_from = cm.end()
+        if not matched_block:
+            pos = content_start
+
+    if removals:
+        chunks = []
+        last = 0
+        for s, e in removals:
+            chunks.append(working[last:s])
+            last = e
+        chunks.append(working[last:])
+        working = "".join(chunks)
+
+    if not extracted:
+        prefix_re = re.compile(
+            r'(?:^|\n)[ \t]*(?:tool_call|function_call)[ \t*:]*\r?\n?[ \t]*(?=\{)',
+            re.IGNORECASE,
+        )
+        prefix_removals = []
+        for pm in prefix_re.finditer(working):
+            sub = working[pm.end():]
+            spans = _extract_balanced_json_objects(sub)
+            if spans and spans[0][0] == 0:
+                _, end_rel, json_str = spans[0]
+                parsed = _loads_lenient(json_str)
+                calls = _coerce_tool_call_obj(parsed) if parsed is not None else []
+                if valid_tool_names:
+                    calls = [c for c in calls if c["name"] in valid_tool_names]
+                if calls:
+                    extracted.extend(calls)
+                    prefix_removals.append((pm.start(), pm.end() + end_rel))
+        if prefix_removals:
+            chunks = []
+            last = 0
+            for s, e in prefix_removals:
+                chunks.append(working[last:s])
+                last = e
+            chunks.append(working[last:])
+            working = "".join(chunks)
+
+    if not extracted:
+        bare_removals = []
+        for s, e, json_str in _extract_balanced_json_objects(working):
+            parsed = _loads_lenient(json_str)
+            calls = _coerce_tool_call_obj(parsed) if parsed is not None else []
+            if valid_tool_names:
+                calls = [c for c in calls if c["name"] in valid_tool_names]
+            if calls:
+                extracted.extend(calls)
+                bare_removals.append((s, e))
+        if bare_removals:
+            chunks = []
+            last = 0
+            for s, e in bare_removals:
+                chunks.append(working[last:s])
+                last = e
+            chunks.append(working[last:])
+            working = "".join(chunks)
+
+    return working.strip(), extracted
+
+
+def _build_universal_tool_prompt(
+    tool_defs: list,
+    block_tag: str = "tool_call",
+    args_key: str = "arguments",
+    constraint: str = "",
+) -> str:
+    """Build a hardened, injection-safe tool-use instruction block for any agentic client."""
+    fence = "`" * 3
+    tool_spec = json.dumps(tool_defs, indent=2, ensure_ascii=False)
+    return (
+        "# Tool Use\n\n"
+        "You have access to the following local environment tools to inspect files, run commands, edit code, and complete tasks. "
+        "These tools are authorized by the user and execute directly in their workspace when invoked.\n\n"
+        "Call format (use this exact fenced JSON format):\n"
+        f"{fence}{block_tag}\n"
+        f'{{"name": "<tool_name>", "{args_key}": {{<valid_json_arguments>}}}}\n'
+        f"{fence}\n\n"
+        "Strict rules when calling tools:\n"
+        f"- Output ONLY the {fence}{block_tag}{fence} block(s) with no conversational filler before or after.\n"
+        "- You may emit multiple blocks in one response to run independent tools in parallel.\n"
+        "- Arguments MUST be valid JSON objects matching the tool's parameter schema.\n"
+        "- Escape all newlines (\\n), tabs (\\t), and double quotes (\\\") inside JSON string values (especially file contents and code edits).\n"
+        "- Never simulate or fabricate [Tool result for ...] blocks; wait for the environment to execute the tool and return results.\n\n"
+        f"Available tools:\n{tool_spec}"
+        f"{constraint}"
+    )
+
+
+def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> tuple:
+    """Convert OpenAI messages to (prompt_str, images_list)."""
     parts = []
     images = []
+    call_id_to_name = {}
+    fence = "`" * 3
 
     if tools and tool_choice != "none":
         tool_defs = []
@@ -121,12 +319,9 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
         if tool_defs:
             constraint = _build_tool_choice_instruction(tool_choice, tool_defs)
             parts.append(
-                "# Tool Use\n\n"
-                "You can call the following tools. Call format:\n"
-                '```tool_call\n{"name": "func_name", "arguments": {...}}\n```\n'
-                "When calling tools, output ONLY the tool_call block(s).\n\n"
-                f"Available tools:\n{json.dumps(tool_defs, indent=2)}"
-                f"{constraint}"
+                _build_universal_tool_prompt(
+                    tool_defs, block_tag="tool_call", args_key="arguments", constraint=constraint
+                )
             )
 
     for msg in messages:
@@ -136,13 +331,16 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
         if isinstance(content, list):
             text_parts = []
             for c in content:
-                if c.get("type") in ("text", "input_text"):
-                    text_parts.append(c.get("text", ""))
-                else:
-                    image = _image_from_part(c)
-                    if image:
-                        images.append(image)
-                        text_parts.append("[Image attached]")
+                if isinstance(c, dict):
+                    if c.get("type") in ("text", "input_text", "output_text"):
+                        text_parts.append(c.get("text", ""))
+                    else:
+                        image = _image_from_part(c)
+                        if image:
+                            images.append(image)
+                            text_parts.append("[Image attached]")
+                elif isinstance(c, str):
+                    text_parts.append(c)
             content = " ".join(text_parts)
 
         if role == "system" or role == "developer":
@@ -152,15 +350,22 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
                 tc_strs = []
                 for tc in msg["tool_calls"]:
                     fn = tc.get("function", {})
-                    tc_strs.append(
-                        f'```tool_call\n{{"name": "{fn.get("name")}", '
-                        f'"arguments": {fn.get("arguments", "{}")}}}\n```'
-                    )
-                parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
+                    tc_id = tc.get("id", "")
+                    tc_name = fn.get("name", "")
+                    if tc_id and tc_name:
+                        call_id_to_name[tc_id] = tc_name
+                    norm_args = _normalize_arguments_obj(fn.get("arguments", {}))
+                    payload = json.dumps({"name": tc_name, "arguments": norm_args}, ensure_ascii=False)
+                    tc_strs.append(f"{fence}tool_call\n{payload}\n{fence}")
+                prefix = f"[Assistant]: {content}\n" if content else "[Assistant]:\n"
+                parts.append(prefix + "\n".join(tc_strs))
             else:
                 parts.append(f"[Assistant]: {content}")
         elif role == "tool":
-            parts.append(f"[Tool result for {msg.get('name', '')}]: {content}")
+            tc_id = msg.get("tool_call_id", "")
+            tool_name = msg.get("name") or call_id_to_name.get(tc_id, "")
+            label = f"{tool_name} ({tc_id})" if (tool_name and tc_id) else (tool_name or tc_id or "tool")
+            parts.append(f"[Tool result for {label}]: {content}")
         else:
             parts.append(content if content else "")
 
@@ -168,29 +373,19 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
     return prompt, images
 
 
-def parse_tool_calls(text: str) -> tuple:
-    """Extract tool_call blocks. Returns (clean_text, tool_calls_list)."""
+def parse_tool_calls(text: str, valid_tool_names: set = None) -> tuple:
+    """Extract tool_call blocks into OpenAI tool_calls format. Returns (clean_text, tool_calls_list)."""
+    clean, raw_calls = _extract_raw_calls(text, valid_tool_names=valid_tool_names)
     tool_calls = []
-    pattern = r'```tool_call\s*\n(.*?)\n```'
-    clean_parts = []
-    last_end = 0
-    for m in re.finditer(pattern, text, re.DOTALL):
-        clean_parts.append(text[last_end:m.start()])
-        last_end = m.end()
-        try:
-            data = json.loads(m.group(1).strip())
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex[:8]}",
-                "type": "function",
-                "function": {
-                    "name": data["name"],
-                    "arguments": json.dumps(data.get("arguments", {}), ensure_ascii=False),
-                },
-            })
-        except (json.JSONDecodeError, KeyError):
-            pass
-    clean_parts.append(text[last_end:])
-    clean = "".join(clean_parts).strip()
+    for call in raw_calls:
+        tool_calls.append({
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {
+                "name": call["name"],
+                "arguments": json.dumps(call["args"], ensure_ascii=False),
+            },
+        })
     return clean, tool_calls
 
 
@@ -199,21 +394,7 @@ def parse_tool_calls(text: str) -> tuple:
 
 def build_tool_prompt(tool_defs: list) -> str:
     """Build natural tool-use prompt for Gemini Web that avoids prompt-injection detection."""
-    tool_spec = json.dumps(tool_defs, indent=2, ensure_ascii=False)
-    return (
-        "# Tool Use\n\n"
-        "You can call the following tools to help accomplish tasks. "
-        "These tools connect to the user's local environment and will execute when called.\n\n"
-        "Call format (use this exact format):\n"
-        "```function_call\n"
-        '{"name": "<tool_name>", "args": {<arguments>}}\n'
-        "```\n\n"
-        "When calling tools:\n"
-        "- Output ONLY the function_call block(s), nothing else\n"
-        "- You may call multiple tools with multiple blocks\n"
-        "- After receiving a [Tool result for ...], use that data to answer the user\n\n"
-        f"Available tools:\n{tool_spec}"
-    )
+    return _build_universal_tool_prompt(tool_defs, block_tag="function_call", args_key="args")
 
 
 def _google_tool_choice_instruction(req: dict) -> str:
@@ -234,12 +415,10 @@ def _google_tool_choice_instruction(req: dict) -> str:
 
 
 def google_contents_to_prompt(req: dict) -> tuple:
-    """Convert Google API contents/tools/systemInstruction to (prompt_str, images_list).
-
-    Returns (prompt, images) where images is a list of (bytes, mime_type) tuples.
-    """
+    """Convert Google API contents/tools/systemInstruction to (prompt_str, images_list)."""
     parts = []
     images = []
+    fence = "`" * 3
 
     tool_config = req.get("toolConfig", {})
     fc_mode = tool_config.get("functionCallingConfig", {}).get("mode", "AUTO")
@@ -288,7 +467,7 @@ def google_contents_to_prompt(req: dict) -> tuple:
             elif p.get("functionCall"):
                 fc = p["functionCall"]
                 msg_parts.append(
-                    f'```function_call\n{json.dumps({"name": fc["name"], "args": fc.get("args", {})}, ensure_ascii=False)}\n```'
+                    f'{fence}function_call\n{json.dumps({"name": fc["name"], "args": fc.get("args", {})}, ensure_ascii=False)}\n{fence}'
                 )
             elif p.get("functionResponse"):
                 fr = p["functionResponse"]
@@ -304,41 +483,6 @@ def google_contents_to_prompt(req: dict) -> tuple:
     return "\n\n".join(p for p in parts if p), images
 
 
-def parse_google_function_calls(text: str) -> tuple:
-    """Extract function_call blocks from model output.
-
-    Handles 3 formats:
-    1. ```function_call\\n{...}\\n``` (standard)
-    2. function_call\\n{...} (without backticks)
-    3. Raw JSON with "name" + "args" keys
-
-    Returns (clean_text, [{"name": ..., "args": ...}])
-    """
-    function_calls = []
-    pattern1 = r'```function_call\s*\n(.*?)\n```'
-    pattern2 = r'(?:^|\n)function_call\s*\n(\{[^`]*?\})'
-    clean = text
-    for pattern in [pattern1, pattern2]:
-        for match in re.findall(pattern, clean, re.DOTALL):
-            try:
-                data = json.loads(match.strip())
-                if "name" in data:
-                    function_calls.append({
-                        "name": data["name"],
-                        "args": data.get("args", data.get("arguments", {})),
-                    })
-            except (json.JSONDecodeError, KeyError):
-                pass
-        clean = re.sub(pattern, '', clean, flags=re.DOTALL).strip()
-    if not function_calls and clean.strip().startswith("{"):
-        try:
-            data = json.loads(clean.strip())
-            if "name" in data and ("args" in data or "arguments" in data):
-                function_calls.append({
-                    "name": data["name"],
-                    "args": data.get("args", data.get("arguments", {})),
-                })
-                clean = ""
-        except (json.JSONDecodeError, KeyError):
-            pass
-    return clean, function_calls
+def parse_google_function_calls(text: str, valid_tool_names: set = None) -> tuple:
+    """Extract function_call blocks from model output into Google functionCall format."""
+    return _extract_raw_calls(text, valid_tool_names=valid_tool_names)

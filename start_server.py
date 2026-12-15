@@ -82,6 +82,10 @@ def main():
     cfg_path = os.path.join(app_dir, "config.json")
     if os.path.exists(cfg_path):
         gemini_web2api.load_config(cfg_path)
+
+    # Refresh build label (gemini_bl) from gemini.google.com to prevent 405 errors
+    print("[*] Checking latest Gemini web build label (BL)...")
+    gemini_web2api.update_bl_if_needed()
     
     port = gemini_web2api.CONFIG.get("port", 8081)
     keys = gemini_web2api.CONFIG.get("api_keys") or []

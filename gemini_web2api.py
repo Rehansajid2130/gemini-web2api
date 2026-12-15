@@ -597,7 +597,7 @@ def fetch_latest_bl() -> Optional[str]:
 
         html = resp.read().decode("utf-8", errors="replace")
 
-        m = re.search(r'(boq_assistant-bard-web-server_\d+\.\d+_p\d+)', html)
+        m = re.search(r'(boq_(?:gemini-web-uiserver|assistant-bard-web-server)_\d+\.\d+_p\d+)', html)
 
         if m:
 
@@ -1251,7 +1251,7 @@ def image_from_part(part: dict):
 
     return None
 
-def messages_to_prompt(messages: list, tools: list = None) -> tuple:
+def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> tuple:
 
     """Convert OpenAI messages to (prompt_str, images_list)."""
 
@@ -1259,7 +1259,7 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
 
     images = []
 
-    if tools:
+    if tools and tool_choice != "none":
 
         # Enforce maximum 128 tools per OpenAI spec
 
@@ -1331,6 +1331,14 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
 
                 log(f"Tools block compressed ({len(tool_defs)} tools, parameters preserved)")
 
+            choice_hint = ""
+            if tool_choice == "required":
+                choice_hint = "\nYou MUST call at least one tool from the list above."
+            elif isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+                forced_name = (tool_choice.get("function") or {}).get("name")
+                if forced_name:
+                    choice_hint = f"\nYou MUST call the tool '{forced_name}'."
+
             parts.append(
 
                 "[System instruction]: You have access to tools and MCP functions.\n"
@@ -1343,7 +1351,7 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
 
                 "```\n"
 
-                f"Available tools:\n{tools_json}"
+                f"Available tools:\n{tools_json}{choice_hint}"
 
             )
 
@@ -1373,6 +1381,8 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
             "</artifact>\n"
             "Do NOT wrap the <artifact> tag in markdown code blocks. Ensure all styles and scripts are fully included so the preview renders immediately with production-grade aesthetics. For general non-coding conversational questions, answer normally."
         )
+
+    tool_id_to_name = {}
 
     for msg in messages:
 
@@ -1416,6 +1426,10 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
 
                     fn = tc.get("function", {})
 
+                    tc_id = tc.get("id")
+                    if tc_id and fn.get("name"):
+                        tool_id_to_name[tc_id] = fn["name"]
+
                     tc_strs.append(
 
                         f'```tool_call\n{{"name": "{fn.get("name")}", '
@@ -1432,7 +1446,8 @@ def messages_to_prompt(messages: list, tools: list = None) -> tuple:
 
         elif role == "tool":
 
-            parts.append(f"[Tool result for {msg.get('name', '')}]: {content}")
+            tool_name = msg.get("name") or tool_id_to_name.get(msg.get("tool_call_id"), "")
+            parts.append(f"[Tool result for {tool_name}]: {content}")
 
         else:
 
@@ -1506,45 +1521,18 @@ def google_contents_to_prompt(req: dict) -> tuple:
 
     return "\n\n".join(part for part in parts if part), images
 
-def _extract_single_tool_call(raw_json: str) -> dict:
-
-    raw_json = raw_json.strip()
-
-    if not (raw_json.startswith("{") and raw_json.endswith("}")):
-
-        start = raw_json.find("{")
-
-        end = raw_json.rfind("}")
-
-        if start != -1 and end != -1 and end > start:
-
-            raw_json = raw_json[start:end+1]
-
-        else:
-
-            return None
-
-    try:
-
-        data = json.loads(raw_json)
-
-    except Exception:
-
-        fixed = re.sub(r',\s*([\]}])', r'\1', raw_json)
-
-        try:
-
-            data = json.loads(fixed)
-
-        except Exception:
-
-            return None
+def _normalize_single_tool_dict(data: dict, valid_tool_names: set = None) -> dict:
 
     if not isinstance(data, dict):
 
         return None
 
     name = data.get("name") or data.get("function")
+
+    if isinstance(name, dict):
+
+        # OpenAI-style {"type": "function", "function": {"name": ..., "arguments": ...}}
+        return _normalize_single_tool_dict(name, valid_tool_names)
 
     args = data.get("arguments")
 
@@ -1556,12 +1544,17 @@ def _extract_single_tool_call(raw_json: str) -> dict:
 
         if "tool_call" in data and isinstance(data["tool_call"], dict):
 
-            return _extract_single_tool_call(json.dumps(data["tool_call"]))
+            return _normalize_single_tool_dict(data["tool_call"], valid_tool_names)
 
         if "function_call" in data and isinstance(data["function_call"], dict):
 
-            return _extract_single_tool_call(json.dumps(data["function_call"]))
+            return _normalize_single_tool_dict(data["function_call"], valid_tool_names)
 
+        return None
+
+    raw_name = str(name)
+    clean_name = re.sub(r'[^A-Za-z0-9_-]', '_', raw_name)[:64] or "tool_call"
+    if valid_tool_names and raw_name not in valid_tool_names and clean_name not in valid_tool_names:
         return None
 
     # Handle argument formatting: ensure it is always a valid JSON object string
@@ -1632,7 +1625,50 @@ def _extract_single_tool_call(raw_json: str) -> dict:
         },
     }
 
-def parse_tool_calls(text: str) -> tuple:
+def _extract_tool_calls_from_block(raw_text: str, valid_tool_names: set = None) -> list:
+
+    """Decode one or more JSON objects/arrays from a tool_call block."""
+
+    text = raw_text.strip()
+    if not text:
+        return []
+
+    decoder = json.JSONDecoder()
+    results = []
+
+    def _collect(parsed):
+        if isinstance(parsed, dict):
+            tc = _normalize_single_tool_dict(parsed, valid_tool_names)
+            if tc:
+                results.append(tc)
+        elif isinstance(parsed, list):
+            for item in parsed:
+                _collect(item)
+
+    idx = 0
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx] not in "{[":
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+            _collect(obj)
+            idx = end
+        except Exception:
+            # Try stripping trailing commas once on the remaining slice
+            fixed = re.sub(r',\s*([\]}])', r'\1', text[idx:])
+            try:
+                obj, end = decoder.raw_decode(fixed, 0)
+                _collect(obj)
+                break
+            except Exception:
+                idx += 1
+
+    return results
+
+def parse_tool_calls(text: str, valid_tool_names: set = None) -> tuple:
 
     """Extract tool_call blocks from multiple formats. Returns (clean_text, tool_calls_list)."""
 
@@ -1650,11 +1686,7 @@ def parse_tool_calls(text: str) -> tuple:
 
     for match in re.findall(p1, clean, re.DOTALL):
 
-        tc = _extract_single_tool_call(match)
-
-        if tc:
-
-            raw_tool_calls.append(tc)
+        raw_tool_calls.extend(_extract_tool_calls_from_block(match, valid_tool_names))
 
     clean = re.sub(p1, '', clean, flags=re.DOTALL)
 
@@ -1664,29 +1696,24 @@ def parse_tool_calls(text: str) -> tuple:
 
     for match in re.findall(p2, clean, re.DOTALL):
 
-        tc = _extract_single_tool_call(match)
-
-        if tc:
-
-            raw_tool_calls.append(tc)
+        raw_tool_calls.extend(_extract_tool_calls_from_block(match, valid_tool_names))
 
     clean = re.sub(p2, '', clean, flags=re.DOTALL)
 
-    # Pattern 3: ```json ... ``` code blocks containing a tool call
+    # Pattern 3: ```json ... ``` code blocks containing a valid tool call
 
     p3 = r'```(?:json)?\s*\n?(.*?)\n?```'
 
-    for match in re.findall(p3, clean, re.DOTALL):
+    def _replace_p3(m):
+        body = m.group(1)
+        if '"name"' in body or '"function"' in body:
+            found = _extract_tool_calls_from_block(body, valid_tool_names)
+            if found:
+                raw_tool_calls.extend(found)
+                return ''
+        return m.group(0)
 
-        if '"name"' in match or '"function"' in match:
-
-            tc = _extract_single_tool_call(match)
-
-            if tc:
-
-                raw_tool_calls.append(tc)
-
-                clean = clean.replace(match, '')
+    clean = re.sub(p3, _replace_p3, clean, flags=re.DOTALL)
 
     clean = re.sub(r'```(?:tool_call|tool-call|json)?\s*```', '', clean).strip()
 
@@ -2006,7 +2033,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         return resolved, cfg["mode"], (think_override if think_override is not None else cfg["think"]), None, extra
 
-    def _call_gemini(self, prompt, model_id, think_mode, tools, file_refs=None, extra_fields=None):
+    def _call_gemini(self, prompt, model_id, think_mode, tools, file_refs=None, extra_fields=None, tool_choice=None):
 
         raw = gemini_stream_generate(prompt, model_id, think_mode, file_refs, extra_fields)
 
@@ -2014,9 +2041,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         tool_calls = None
 
-        if tools and text:
+        if tools and text and tool_choice != "none":
 
-            text, tool_calls = parse_tool_calls(text)
+            valid_names = set()
+            for t in tools:
+                fn = t.get("function", t) if isinstance(t, dict) else {}
+                tname = fn.get("name") or (t.get("name") if isinstance(t, dict) else None)
+                if tname:
+                    valid_names.add(tname)
+                    valid_names.add(re.sub(r'[^A-Za-z0-9_-]', '_', str(tname))[:64])
+
+            text, tool_calls = parse_tool_calls(text, valid_names or None)
 
         return text or "", tool_calls
 
@@ -2033,8 +2068,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         tools = req.get("tools")
+        tool_choice = req.get("tool_choice")
 
-        prompt, images = messages_to_prompt(req.get("messages", []), tools)
+        prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice=tool_choice)
 
         if not prompt.strip():
 
@@ -2060,7 +2096,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
             return
 
-        if stream and not tools:
+        if stream and (not tools or tool_choice == "none"):
 
             # True streaming: forward chunks as they arrive
 
@@ -2118,7 +2154,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         try:
 
-            text, tool_calls = self._call_gemini(prompt, model_id, think_mode, tools, file_refs, extra)
+            text, tool_calls = self._call_gemini(prompt, model_id, think_mode, tools, file_refs, extra, tool_choice=tool_choice)
 
         except Exception as e:
 
@@ -2303,7 +2339,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
             file_refs = upload_images(images)
 
-            text, tool_calls = self._call_gemini(prompt, model_id, think_mode, tools, file_refs, extra)
+            text, tool_calls = self._call_gemini(prompt, model_id, think_mode, tools, file_refs, extra, tool_choice=tool_choice)
 
         except Exception as e:
 

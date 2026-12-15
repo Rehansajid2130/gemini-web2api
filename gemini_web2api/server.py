@@ -14,6 +14,25 @@ from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
 
 
+def _extract_openai_tool_names(tools: list) -> set:
+    names = set()
+    for tool in tools or []:
+        if isinstance(tool, dict):
+            fn = tool.get("function", tool) if tool.get("type") == "function" else tool
+            name = fn.get("name") or tool.get("name")
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+    return names
+
+
+def _is_tool_call_required(tool_choice) -> bool:
+    if tool_choice == "required":
+        return True
+    if isinstance(tool_choice, dict) and tool_choice.get("function", {}).get("name"):
+        return True
+    return False
+
+
 def _usage(prompt: str, text: str) -> dict:
     p = len(prompt) // 4
     c = len(text or "") // 4
@@ -245,19 +264,93 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         tool_calls = None
         if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
+            valid_names = _extract_openai_tool_names(tools) or None
+            text, tool_calls = parse_tool_calls(text, valid_tool_names=valid_names)
+            if not tool_calls and _is_tool_call_required(tool_choice):
+                fence = "`" * 3
+                retry_prompt = (
+                    prompt
+                    + f"\n\n[Assistant]: {text}"
+                    + f"\n\n[System instruction]: Your previous reply did not include a valid {fence}tool_call{fence} block. "
+                    + f"Respond ONLY with a valid {fence}tool_call{fence} fenced JSON block calling the required tool."
+                )
+                try:
+                    retry_text = generate(retry_prompt, model_id, think_mode, file_refs, extra_fields)
+                    if retry_text:
+                        text, tool_calls = parse_tool_calls(retry_text, valid_tool_names=valid_names)
+                except Exception:
+                    pass
         msg = {"role": "assistant", "content": text or None}
         if tool_calls:
             msg["tool_calls"] = tool_calls
         finish = "tool_calls" if tool_calls else "stop"
 
         if stream:
-            self._start_sse()
-            chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                     "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
-            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+            try:
+                self._start_sse()
+                created = int(time.time())
+                first_chunk = {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": ""},
+                        "finish_reason": None,
+                    }],
+                }
+                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
+                if text:
+                    text_chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"content": text},
+                            "finish_reason": None,
+                        }],
+                    }
+                    self.wfile.write(f"data: {json.dumps(text_chunk, ensure_ascii=False)}\n\n".encode())
+                if tool_calls:
+                    streamed_tcs = [
+                        {
+                            "index": idx,
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["function"]["name"],
+                                "arguments": tc["function"]["arguments"],
+                            },
+                        }
+                        for idx, tc in enumerate(tool_calls)
+                    ]
+                    tc_chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"tool_calls": streamed_tcs},
+                            "finish_reason": None,
+                        }],
+                    }
+                    self.wfile.write(f"data: {json.dumps(tc_chunk, ensure_ascii=False)}\n\n".encode())
+                end_chunk = {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                }
+                self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         else:
             self.send_json({
                 "id": cid, "object": "chat.completion", "created": int(time.time()),
@@ -338,7 +431,22 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         tool_calls = None
         if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
+            valid_names = _extract_openai_tool_names(tools) or None
+            text, tool_calls = parse_tool_calls(text, valid_tool_names=valid_names)
+            if not tool_calls and _is_tool_call_required(tool_choice):
+                fence = "`" * 3
+                retry_prompt = (
+                    prompt
+                    + f"\n\n[Assistant]: {text}"
+                    + f"\n\n[System instruction]: Your previous reply did not include a valid {fence}tool_call{fence} block. "
+                    + f"Respond ONLY with a valid {fence}tool_call{fence} fenced JSON block calling the required tool."
+                )
+                try:
+                    retry_text = generate(retry_prompt, model_id, think_mode, file_refs, extra_fields)
+                    if retry_text:
+                        text, tool_calls = parse_tool_calls(retry_text, valid_tool_names=valid_names)
+                except Exception:
+                    pass
 
         rid = f"resp_{uuid.uuid4().hex[:16]}"
         mid = f"msg_{uuid.uuid4().hex[:12]}"
@@ -562,7 +670,13 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         response_parts = []
         if has_tools and text:
-            clean_text, function_calls = parse_google_function_calls(text)
+            valid_google_names = {
+                fn.get("name", "").strip()
+                for tg in (req.get("tools") or [])
+                for fn in tg.get("functionDeclarations", [])
+                if fn.get("name")
+            } or None
+            clean_text, function_calls = parse_google_function_calls(text, valid_tool_names=valid_google_names)
             if function_calls:
                 if clean_text:
                     response_parts.append({"text": clean_text})

@@ -9,7 +9,12 @@ from urllib.parse import parse_qs
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
 from gemini_web2api.gemini import _build_payload
 from gemini_web2api.server import GeminiHandler, ThreadedServer
-from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
+from gemini_web2api.tools import (
+    google_contents_to_prompt,
+    messages_to_prompt,
+    parse_google_function_calls,
+    parse_tool_calls,
+)
 
 
 def _decode_payload(payload):
@@ -439,6 +444,80 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[3][1]["delta"], '{"city":"Shanghai"}')
         self.assertEqual(events[4][1]["arguments"], '{"city":"Shanghai"}')
         self.assertEqual(events[-1][1]["response"]["output"][0]["name"], "get_weather")
+
+    @mock.patch("gemini_web2api.server.generate")
+    def test_chat_stream_tool_calls_nested_backticks_and_indexed_deltas(self, mock_generate):
+        fence = "`" * 3
+        mock_generate.return_value = (
+            f"{fence}tool_call\n"
+            '{"name": "edit", "arguments": {"filePath": "/app/demo.md", "oldString": "a", "newString": "' + fence + 'py\nprint(1)\n' + fence + '"}}\n'
+            f"{fence}"
+        )
+
+        status, headers, body = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "Update demo.md"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "edit",
+                            "description": "Edit file",
+                            "parameters": {"type": "object"},
+                        },
+                    }
+                ],
+                "stream": True,
+            },
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/event-stream")
+        chunks = [
+            json.loads(line[len("data: "):])
+            for line in body.splitlines()
+            if line.startswith("data: {")
+        ]
+        self.assertEqual(chunks[0]["choices"][0]["delta"]["role"], "assistant")
+        tc_delta = chunks[1]["choices"][0]["delta"]["tool_calls"][0]
+        self.assertEqual(tc_delta["index"], 0)
+        self.assertEqual(tc_delta["function"]["name"], "edit")
+        parsed_args = json.loads(tc_delta["function"]["arguments"])
+        self.assertEqual(parsed_args["newString"], fence + "py\nprint(1)\n" + fence)
+        self.assertEqual(chunks[2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertTrue(body.endswith("data: [DONE]\n\n"))
+
+    def test_universal_tool_parser_handles_variants_and_history_correlation(self):
+        fence = "`" * 3
+        raw = (
+            f"{fence}json\n"
+            '{"name": "write", "arguments": "{\\"filePath\\": \\"/a.py\\", \\"content\\": \\"line1\nline2\\"}",}\n'
+            f"{fence}"
+        )
+        _, calls = parse_tool_calls(raw, valid_tool_names={"write"})
+        self.assertEqual(len(calls), 1)
+        args = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(args["filePath"], "/a.py")
+        self.assertEqual(args["content"], "line1\nline2")
+
+        _, gcalls = parse_google_function_calls(
+            '{"name": "read", "args": {"filePath": "/a.py"}}', valid_tool_names={"read"}
+        )
+        self.assertEqual(gcalls, [{"name": "read", "args": {"filePath": "/a.py"}}])
+
+        prompt, _ = messages_to_prompt([
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_999", "type": "function", "function": {"name": "read", "arguments": '{"filePath":"/a.py"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_999", "content": "file body"},
+        ])
+        self.assertIn("[Tool result for read (call_999)]: file body", prompt)
 
 
 if __name__ == "__main__":
